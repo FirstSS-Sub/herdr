@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(any(windows, test))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -92,8 +91,15 @@ pub struct TerminalState {
     pub launch_argv: Option<Vec<String>>,
     pub respawn_shell_on_exit: bool,
     recent_agent_process_exit_at: Option<Instant>,
+    persisted_session_agent_conflict_since: Option<Instant>,
+    observed_detected_agents: Vec<Agent>,
     pub pending_agent_resume_plan: Option<crate::agent_resume::AgentResumePlan>,
 }
+
+/// How long a different known agent must stay detected in a pane before a
+/// persisted agent session whose owner was never observed in this pane is
+/// dropped.
+const PERSISTED_SESSION_AGENT_CONFLICT_GRACE: Duration = Duration::from_secs(30);
 
 impl TerminalState {
     pub fn new(id: TerminalId, cwd: PathBuf) -> Self {
@@ -119,6 +125,8 @@ impl TerminalState {
             launch_argv: None,
             respawn_shell_on_exit: false,
             recent_agent_process_exit_at: None,
+            persisted_session_agent_conflict_since: None,
+            observed_detected_agents: Vec::new(),
             pending_agent_resume_plan: None,
         }
     }
@@ -285,6 +293,7 @@ impl TerminalState {
         {
             self.persisted_agent_session = None;
         }
+        self.reconcile_persisted_session_with_detected_agent(agent, process_exited, now);
         if self.hook_authority_not_newer_than(now)
             && (self.hook_authority_conflicts_with_detected_agent(agent)
                 || (previous_detected_agent.is_some()
@@ -818,6 +827,61 @@ impl TerminalState {
                 session.session_ref.value.clone(),
             )
         })
+    }
+
+    /// Drops a persisted agent session whose owner was never seen in this pane
+    /// once a different known agent has been running there for a sustained
+    /// period.
+    ///
+    /// Session ownership normally moves when the owning agent's process exit is
+    /// observed (see the `process_exited` handling in
+    /// `set_detected_state_with_screen_signals_at`). That evidence is missed
+    /// when the exit happened while the server was down: the restored session
+    /// then sticks forever, because cross-owner session reports are rejected by
+    /// design and `pane.release_agent` is a no-op for reserved native sources.
+    /// A different agent staying in the foreground of a pane whose recorded
+    /// owner was never detected since this state was loaded is equivalent
+    /// evidence that the owner is gone, and resuming its session here would
+    /// relaunch the wrong agent.
+    ///
+    /// Owners that were detected in this pane at least once are never
+    /// reconciled away: a live agent that hands the foreground to another
+    /// known agent for a while (for example claude running `codex exec` as a
+    /// subtask) must keep its session.
+    fn reconcile_persisted_session_with_detected_agent(
+        &mut self,
+        agent: Option<Agent>,
+        process_exited: bool,
+        now: Instant,
+    ) {
+        if let Some(detected) = agent {
+            if !process_exited && !self.observed_detected_agents.contains(&detected) {
+                self.observed_detected_agents.push(detected);
+            }
+        }
+        let conflicting = !process_exited
+            && match (agent, self.persisted_agent_session.as_ref()) {
+                (Some(detected), Some(session)) => crate::detect::parse_agent_label(&session.agent)
+                    .is_some_and(|persisted| {
+                        persisted != detected && !self.observed_detected_agents.contains(&persisted)
+                    }),
+                _ => false,
+            };
+        if !conflicting {
+            self.persisted_session_agent_conflict_since = None;
+            return;
+        }
+        match self.persisted_session_agent_conflict_since {
+            None => self.persisted_session_agent_conflict_since = Some(now),
+            Some(since)
+                if now.saturating_duration_since(since)
+                    >= PERSISTED_SESSION_AGENT_CONFLICT_GRACE =>
+            {
+                self.persisted_agent_session = None;
+                self.persisted_session_agent_conflict_since = None;
+            }
+            Some(_) => {}
+        }
     }
 
     fn current_session_owner_conflicts(&self, source: &str, agent_label: &str) -> bool {
@@ -3466,6 +3530,263 @@ mod tests {
                 .as_ref()
                 .map(|session| session.session_ref.value.as_str()),
             Some("opencode-old")
+        );
+    }
+
+    #[test]
+    fn sustained_different_agent_detection_clears_stale_persisted_session() {
+        let mut terminal = test_terminal();
+        terminal
+            .set_agent_session_ref(
+                "herdr:codex".into(),
+                "codex".into(),
+                crate::agent_resume::AgentSessionRef::id("codex-session"),
+                Some(20),
+            )
+            .expect("initial session should be accepted");
+
+        // claude starts running in the pane while the codex exit was never
+        // observed (e.g. the pane was restored after codex had already exited).
+        let start = Instant::now();
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Claude),
+            AgentState::Working,
+            false,
+            false,
+            true,
+            false,
+            start,
+        );
+        assert!(
+            terminal.persisted_agent_session.is_some(),
+            "a conflicting detection must not clear the session immediately"
+        );
+
+        let mutation = terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Claude),
+            AgentState::Working,
+            false,
+            false,
+            true,
+            false,
+            start + PERSISTED_SESSION_AGENT_CONFLICT_GRACE,
+        );
+        assert!(
+            terminal.persisted_agent_session.is_none(),
+            "a sustained conflicting detection should drop the stale session"
+        );
+        assert!(
+            mutation.session_ref_changed,
+            "dropping the stale session must mark the session identity dirty"
+        );
+
+        // The pane is unowned again, so the running agent's session lands.
+        terminal
+            .set_agent_session_ref(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                Some(21),
+            )
+            .expect("the detected agent's session should be accepted after reconciliation");
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| (session.source.as_str(), session.session_ref.value.as_str())),
+            Some(("herdr:claude", "claude-session"))
+        );
+    }
+
+    #[test]
+    fn brief_different_agent_detection_keeps_persisted_session() {
+        let mut terminal = test_terminal();
+        terminal
+            .set_agent_session_ref(
+                "herdr:codex".into(),
+                "codex".into(),
+                crate::agent_resume::AgentSessionRef::id("codex-session"),
+                Some(20),
+            )
+            .expect("initial session should be accepted");
+
+        let start = Instant::now();
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Claude),
+            AgentState::Working,
+            false,
+            false,
+            true,
+            false,
+            start,
+        );
+        // The pane drops back to a plain shell before the grace period
+        // elapses, which resets the conflict timer.
+        terminal.set_detected_state_with_screen_signals_at(
+            None,
+            AgentState::Unknown,
+            false,
+            false,
+            false,
+            false,
+            start + Duration::from_secs(1),
+        );
+        // A much later claude flicker starts a fresh grace window.
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Claude),
+            AgentState::Working,
+            false,
+            false,
+            true,
+            false,
+            start + PERSISTED_SESSION_AGENT_CONFLICT_GRACE + Duration::from_secs(1),
+        );
+
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| session.session_ref.value.as_str()),
+            Some("codex-session")
+        );
+    }
+
+    #[test]
+    fn observed_session_owner_survives_sustained_foreground_handoff() {
+        let mut terminal = test_terminal();
+        // claude runs in the pane and its session is recorded.
+        let start = Instant::now();
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Claude),
+            AgentState::Working,
+            false,
+            false,
+            true,
+            false,
+            start,
+        );
+        terminal
+            .set_agent_session_ref(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                Some(20),
+            )
+            .expect("initial session should be accepted");
+
+        // claude hands the foreground to a codex subtask for longer than the
+        // grace period (e.g. `codex exec ...`). claude still owns the pane.
+        for offset in [
+            Duration::from_secs(1),
+            Duration::from_secs(1) + PERSISTED_SESSION_AGENT_CONFLICT_GRACE * 2,
+        ] {
+            terminal.set_detected_state_with_screen_signals_at(
+                Some(Agent::Codex),
+                AgentState::Working,
+                false,
+                false,
+                true,
+                false,
+                start + offset,
+            );
+        }
+
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| session.session_ref.value.as_str()),
+            Some("claude-session"),
+            "an owner that was detected in this pane must never be reconciled away"
+        );
+    }
+
+    #[test]
+    fn durable_full_lifecycle_session_survives_sustained_agent_switch() {
+        let mut terminal = test_terminal();
+        // pi runs in the pane with a live full-lifecycle hook and session ref.
+        let start = Instant::now();
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Working,
+            false,
+            false,
+            true,
+            false,
+            start,
+        );
+        terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::id("pi-session"),
+            Some(20),
+        );
+
+        // The user switches the pane to claude; the hook authority is cleared
+        // and pi's session ref is preserved as the durable session. It must
+        // survive claude staying in the foreground past the grace period,
+        // since pi demonstrably ran in this pane.
+        for offset in [
+            Duration::from_secs(1),
+            Duration::from_secs(1) + PERSISTED_SESSION_AGENT_CONFLICT_GRACE * 2,
+        ] {
+            terminal.set_detected_state_with_screen_signals_at(
+                Some(Agent::Claude),
+                AgentState::Working,
+                false,
+                false,
+                true,
+                false,
+                start + offset,
+            );
+        }
+
+        assert!(terminal.hook_authority.is_none());
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| (session.source.as_str(), session.session_ref.value.as_str())),
+            Some(("herdr:pi", "pi-session"))
+        );
+    }
+
+    #[test]
+    fn missing_detected_agent_keeps_persisted_session_for_restore() {
+        let mut terminal = test_terminal();
+        terminal
+            .set_agent_session_ref(
+                "herdr:codex".into(),
+                "codex".into(),
+                crate::agent_resume::AgentSessionRef::id("codex-session"),
+                Some(20),
+            )
+            .expect("initial session should be accepted");
+
+        // A plain shell (no detected agent) must never drop the session: this
+        // is the normal idle state that agent resume on restore relies on.
+        let start = Instant::now();
+        for offset in [Duration::ZERO, PERSISTED_SESSION_AGENT_CONFLICT_GRACE * 4] {
+            terminal.set_detected_state_with_screen_signals_at(
+                None,
+                AgentState::Unknown,
+                false,
+                false,
+                false,
+                false,
+                start + offset,
+            );
+        }
+
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| session.session_ref.value.as_str()),
+            Some("codex-session")
         );
     }
 
