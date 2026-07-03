@@ -916,13 +916,18 @@ impl TerminalState {
             &agent_label,
             session_start_source.as_deref(),
         );
+        // Taking over a stale session left by a *different* agent uses a
+        // separate, more permissive gate than same-owner replacement. `startup`
+        // is excluded from same-owner replacement to stop a nested launch (e.g.
+        // claude inside claude) from clobbering the parent session, but a
+        // different owner has no parent session in this pane to protect, so a
+        // fresh startup from the agent now in the foreground is a valid takeover
+        // signal. Any genuine session start still requires the reporting agent
+        // to be the one detected in the foreground with a resumable session.
+        let foreground_takeover_allowed = session_start_source.is_some()
+            && self.foreground_agent_confirms_session_owner(&source, &agent_label, &session_ref);
         if self.current_session_owner_conflicts(&source, &agent_label)
-            && !(session_replacement_allowed
-                && self.foreground_agent_confirms_session_owner(
-                    &source,
-                    &agent_label,
-                    &session_ref,
-                ))
+            && !foreground_takeover_allowed
         {
             return None;
         }
@@ -3611,6 +3616,77 @@ mod tests {
                 Some(("herdr:codex", "codex", "codex-session"))
             );
         }
+    }
+
+    #[test]
+    fn foreground_agent_startup_replaces_stale_different_owner_session_ref() {
+        // A freshly launched agent reports SessionStart with source `startup`,
+        // which is excluded from same-owner replacement (nested-launch guard).
+        // For a *different* owner there is no parent session to protect, so the
+        // foreground agent must still be able to take over the stale session —
+        // otherwise the pane stays queued to resume the previous agent until the
+        // first clear/resume/compact.
+        let mut terminal = test_terminal();
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:codex".into(),
+            agent: "codex".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("codex-session").unwrap(),
+        });
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Working);
+
+        let mutation = terminal
+            .set_agent_session_ref_for_session_start(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("claude-session"),
+                Some(21),
+                Some("startup".into()),
+            )
+            .expect("foreground claude startup should replace stale codex session");
+
+        assert!(mutation.session_ref_changed);
+        assert_eq!(
+            terminal.persisted_agent_session.as_ref().map(|session| (
+                session.source.as_str(),
+                session.agent.as_str(),
+                session.session_ref.value.as_str()
+            )),
+            Some(("herdr:claude", "claude", "claude-session"))
+        );
+    }
+
+    #[test]
+    fn same_owner_startup_still_cannot_clobber_nested_session_ref() {
+        // The nested-launch guard for the *same* owner must be unaffected: a
+        // claude launched inside a claude session reports startup and must not
+        // overwrite the parent session id (refs #672).
+        let mut terminal = test_terminal();
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Working);
+        terminal
+            .set_agent_session_ref(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("parent-session"),
+                Some(20),
+            )
+            .expect("initial claude session should be accepted");
+
+        let mutation = terminal.set_agent_session_ref_for_session_start(
+            "herdr:claude".into(),
+            "claude".into(),
+            crate::agent_resume::AgentSessionRef::id("nested-session"),
+            Some(21),
+            Some("startup".into()),
+        );
+
+        assert!(mutation.is_none());
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| session.session_ref.value.as_str()),
+            Some("parent-session")
+        );
     }
 
     #[test]
