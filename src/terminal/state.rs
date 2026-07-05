@@ -39,12 +39,24 @@ struct SuppressedFullLifecycleHookReport {
 enum FullLifecycleHookSuppressionReason {
     HookClear,
     ProcessExit,
+    DetectedAgentConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StaleFullLifecycleHookSession {
     agent_label: String,
     session_ref: crate::agent_resume::AgentSessionRef,
+    /// Present when the session was evicted by a conflicting detection
+    /// without an observed exit: the agent may still be running it, so a
+    /// report advancing past this sequence redeems the session instead of
+    /// staying stale forever. Stores the last accepted sequence at eviction.
+    redeemable_after_seq: Option<RedeemableStaleSeq>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedeemableStaleSeq {
+    AnySeq,
+    After(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,9 +315,16 @@ impl TerminalState {
                     }
                 })
             });
-            self.suppress_current_full_lifecycle_hook_authority(
-                FullLifecycleHookSuppressionReason::HookClear,
-            );
+            // A conflicting live detection may be a temporary foreground
+            // takeover; the evicted agent's process was not seen exiting, so
+            // its session must stay resumable if the agent returns.
+            let suppression_reason =
+                if !process_exited && self.hook_authority_conflicts_with_detected_agent(agent) {
+                    FullLifecycleHookSuppressionReason::DetectedAgentConflict
+                } else {
+                    FullLifecycleHookSuppressionReason::HookClear
+                };
+            self.suppress_current_full_lifecycle_hook_authority(suppression_reason);
             self.hook_authority = None;
             self.persisted_agent_session = durable_session;
         }
@@ -397,6 +416,11 @@ impl TerminalState {
             &source,
             &agent_label,
             &session_ref,
+        ) && !self.redeem_stale_full_lifecycle_hook_session(
+            &source,
+            &agent_label,
+            &session_ref,
+            seq,
         ) {
             return None;
         }
@@ -466,6 +490,7 @@ impl TerminalState {
                         source.clone(),
                         suppressed.agent_label,
                         suppressed_ref,
+                        None,
                     );
                 }
             }
@@ -754,20 +779,32 @@ impl TerminalState {
                     if let Some(session_ref) = suppressed.session_ref.clone() {
                         stale_sessions.push((
                             source.clone(),
-                            StaleFullLifecycleHookSession {
-                                agent_label: suppressed.agent_label.clone(),
-                                session_ref,
-                            },
+                            suppressed.agent_label.clone(),
+                            session_ref,
+                            suppressed.reason,
                         ));
                     }
                 }
                 !should_clear
             });
-        for (source, stale_session) in stale_sessions {
+        for (source, agent_label, session_ref, reason) in stale_sessions {
+            // A session evicted by a conflicting detection without an
+            // observed exit may still be running; record the last accepted
+            // sequence so a report advancing past it can redeem the session.
+            let redeemable_after_seq =
+                if reason == FullLifecycleHookSuppressionReason::DetectedAgentConflict {
+                    Some(match self.hook_report_sequences.get(&source) {
+                        Some(last_seq) => RedeemableStaleSeq::After(*last_seq),
+                        None => RedeemableStaleSeq::AnySeq,
+                    })
+                } else {
+                    None
+                };
             self.remember_stale_full_lifecycle_hook_session(
                 source,
-                stale_session.agent_label,
-                stale_session.session_ref,
+                agent_label,
+                session_ref,
+                redeemable_after_seq,
             );
         }
         self.hook_report_sequences.retain(|source, _| {
@@ -780,21 +817,63 @@ impl TerminalState {
         source: String,
         agent_label: String,
         session_ref: crate::agent_resume::AgentSessionRef,
+        redeemable_after_seq: Option<RedeemableStaleSeq>,
     ) {
         let stale_session = StaleFullLifecycleHookSession {
             agent_label,
             session_ref,
+            redeemable_after_seq,
         };
         let source_stale_sessions = self
             .stale_full_lifecycle_hook_sessions
             .entry(source)
             .or_default();
-        if !source_stale_sessions
-            .iter()
-            .any(|existing| existing == &stale_session)
-        {
+        if !source_stale_sessions.iter().any(|existing| {
+            existing.agent_label == stale_session.agent_label
+                && existing.session_ref == stale_session.session_ref
+        }) {
             source_stale_sessions.push(stale_session);
         }
+    }
+
+    /// A stale session recorded from a conflicting detection without an
+    /// observed exit is redeemed — removed and allowed to report again —
+    /// when the same agent is back in the foreground and its report
+    /// advances past the sequence that was accepted before the eviction.
+    fn redeem_stale_full_lifecycle_hook_session(
+        &mut self,
+        source: &str,
+        agent_label: &str,
+        session_ref: &Option<crate::agent_resume::AgentSessionRef>,
+        seq: Option<u64>,
+    ) -> bool {
+        if self.detected_agent != crate::detect::parse_agent_label(agent_label)
+            || self.detected_agent.is_none()
+        {
+            return false;
+        }
+        let (Some(incoming_ref), Some(seq)) = (session_ref.as_ref(), seq) else {
+            return false;
+        };
+        let Some(stale_sessions) = self.stale_full_lifecycle_hook_sessions.get_mut(source) else {
+            return false;
+        };
+        let Some(index) = stale_sessions.iter().position(|stale| {
+            stale.agent_label == agent_label
+                && &stale.session_ref == incoming_ref
+                && match stale.redeemable_after_seq {
+                    Some(RedeemableStaleSeq::AnySeq) => true,
+                    Some(RedeemableStaleSeq::After(last_seq)) => seq > last_seq,
+                    None => false,
+                }
+        }) else {
+            return false;
+        };
+        stale_sessions.remove(index);
+        if stale_sessions.is_empty() {
+            self.stale_full_lifecycle_hook_sessions.remove(source);
+        }
+        true
     }
 
     fn detected_state_observed_before_release_suppression(
@@ -1006,6 +1085,7 @@ impl TerminalState {
                 source.clone(),
                 agent_label.clone(),
                 replaced_hook_session,
+                None,
             );
             self.hook_authority = None;
         } else if foreground_takeover_allowed {
@@ -2051,6 +2131,280 @@ mod tests {
         assert!(fresh_new.is_some());
         assert!(terminal.hook_authority.is_some());
         assert_eq!(terminal.state, AgentState::Working);
+    }
+
+    #[test]
+    fn transient_takeover_and_return_keeps_live_full_lifecycle_session() {
+        let mut terminal = test_terminal();
+        let session = test_session_path("takeover-live.jsonl");
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(session.clone()),
+            Some(100),
+        );
+
+        // another agent takes the foreground for one detection tick, then pi returns
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Codex),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+
+        let resumed = terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(session),
+            Some(101),
+        );
+
+        assert!(resumed.is_some());
+        assert!(terminal.full_lifecycle_hook_authority_active());
+        assert_eq!(terminal.state, AgentState::Working);
+    }
+
+    #[test]
+    fn transient_takeover_and_return_allows_same_session_resume() {
+        let mut terminal = test_terminal();
+        let session = test_session_path("takeover-resume.jsonl");
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(session.clone()),
+            Some(100),
+        );
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Codex),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+
+        let session_start = terminal.set_agent_session_ref_for_session_start(
+            "herdr:pi".into(),
+            "pi".into(),
+            crate::agent_resume::AgentSessionRef::path(session.clone()),
+            Some(200),
+            Some("resume".into()),
+        );
+        let resumed = terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(session),
+            Some(201),
+        );
+
+        assert!(session_start.is_some());
+        assert!(resumed.is_some());
+        assert!(terminal.full_lifecycle_hook_authority_active());
+    }
+
+    #[test]
+    fn takeover_with_observed_exit_still_stales_old_session() {
+        let mut terminal = test_terminal();
+        let old_session = test_session_path("takeover-exit-old.jsonl");
+        let new_session = test_session_path("takeover-exit-new.jsonl");
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(old_session.clone()),
+            Some(100),
+        );
+
+        // pi's process exits in the same tick another agent takes the foreground
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Codex),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            true,
+            Instant::now(),
+        );
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Unknown,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+
+        let late_old = terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            Some("late".into()),
+            crate::agent_resume::AgentSessionRef::path(old_session),
+            Some(500),
+        );
+        let fresh_new = terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(new_session),
+            Some(501),
+        );
+
+        assert!(late_old.is_none());
+        assert!(fresh_new.is_some());
+        assert!(terminal.full_lifecycle_hook_authority_active());
+    }
+
+    #[test]
+    fn takeover_and_return_rejects_replayed_old_seq_report() {
+        let mut terminal = test_terminal();
+        let session = test_session_path("takeover-replay.jsonl");
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(session.clone()),
+            Some(100),
+        );
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Codex),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+
+        // a replayed report from before the takeover must not redeem the session
+        let replayed = terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(session.clone()),
+            Some(40),
+        );
+        // the live session advancing past the pre-takeover sequence does
+        let live = terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(session),
+            Some(101),
+        );
+
+        assert!(replayed.is_none());
+        assert!(live.is_some());
+        assert!(terminal.full_lifecycle_hook_authority_active());
+    }
+
+    #[test]
+    fn relaunched_session_reanchors_after_unobserved_exit_during_takeover() {
+        let mut terminal = test_terminal();
+        let old_session = test_session_path("takeover-relaunch-old.jsonl");
+        let new_session = test_session_path("takeover-relaunch-new.jsonl");
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(old_session),
+            Some(100),
+        );
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Codex),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Working,
+            false,
+            false,
+            false,
+            false,
+            Instant::now(),
+        );
+
+        // pi exited unobserved during the takeover and was relaunched: the
+        // new session restarts its report sequence from 1
+        let fresh = terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            None,
+            crate::agent_resume::AgentSessionRef::path(new_session),
+            Some(1),
+        );
+
+        assert!(fresh.is_some());
+        assert!(terminal.full_lifecycle_hook_authority_active());
     }
 
     #[test]
